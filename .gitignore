@@ -1,0 +1,5 @@
+data/
+.runtime/
+.chatroom-snapshots/
+logs/
+node_modules/

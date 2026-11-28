@@ -1,0 +1,14 @@
+{
+  "name": "ai-chatroom",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "description": "面向多智能体协作开发的本地 AI 聊天室（Antigravity 群主版）",
+  "scripts": {
+    "start": "node src/server.mjs",
+    "mcp": "node src/mcp-server.mjs",
+    "register-mcp": "node scripts/register-mcp.mjs --apply",
+    "register-mcp:status": "node scripts/register-mcp.mjs --status",
+    "test": "node --test test/chatroom.test.mjs"
+  }
+}

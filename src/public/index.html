@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AI 聊天室 · 多智能体协同开发工作台</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <!-- 左侧栏：项目房间 + 工作目录 + 群成员 -->
+      <aside class="sidebar">
+        <div class="brand">
+          <div class="brand-mark">◈</div>
+          <div>
+            <h1>AI 聊天室</h1>
+            <p class="subtitle">Antigravity 群主协同台</p>
+          </div>
+        </div>
+
+        <section class="panel-block">
+          <div class="block-head">
+            <span>项目房间</span>
+            <button id="btn-new-room" class="btn-ghost" type="button">+ 新建</button>
+          </div>
+          <select id="room-select" class="input-field"></select>
+          <label class="field-label" for="workspace-input">项目工作目录（各 Agent 共同作业路径）</label>
+          <div class="inline-row">
+            <input id="workspace-input" class="input-field" type="text" placeholder="例如 D:\my-project" />
+            <button id="btn-save-workspace" class="btn-secondary" type="button">保存</button>
+          </div>
+        </section>
+
+        <section class="panel-block agents-block">
+          <div class="block-head">
+            <span>群成员（点击 @ 点名）</span>
+            <span id="online-summary" class="pill-count">6</span>
+          </div>
+          <div id="agent-list" class="agent-list"></div>
+        </section>
+      </aside>
+
+      <!-- 中间栏：模式开关 + 群聊消息流 + 快捷指令与输入框 -->
+      <main class="chat-main">
+        <header class="chat-header">
+          <div class="header-left">
+            <h2 id="room-title">默认协作项目</h2>
+            <span id="spec-ver-badge" class="badge-chip">契约 v1</span>
+          </div>
+
+          <div class="header-controls">
+            <div class="mode-switch" role="group" aria-label="协作模式">
+              <button id="btn-mode-discuss" class="mode-btn" type="button" data-mode="discuss">
+                💬 只读讨论
+              </button>
+              <button id="btn-mode-develop" class="mode-btn" type="button" data-mode="develop">
+                🛠️ 协作开发
+              </button>
+            </div>
+
+            <label class="toggle-chip" title="关闭后仅记录消息，不自动拉起命令行智能体">
+              <input id="chk-auto-dispatch" type="checkbox" checked />
+              <span>⚡ @提及自动唤醒</span>
+            </label>
+
+            <button id="btn-stop-all" class="btn-danger" type="button">🛑 停止运行中进程</button>
+          </div>
+        </header>
+
+        <div id="message-list" class="message-list"></div>
+
+        <footer class="composer-area">
+          <div class="quick-workflows">
+            <button class="wf-btn" type="button" data-template="@agy 请作为群主主持本项目立项：先结合当前需求给出架构与目录规范并更新置顶契约黑板，再拆解任务卡片指派给 @claude 和 @codex。">
+              👑 请群主立项拆单 (@agy)
+            </button>
+            <button class="wf-btn" type="button" data-template="@claude @codex 请在只读讨论模式下进行圆桌方案讨论，分别给出架构建议、风险点与分工想法，最后由 @agy 拍板。">
+              💡 圆桌头脑风暴 (@claude @codex)
+            </button>
+            <button class="wf-btn" type="button" data-template="@codex @claude 请根据当前已完成的任务做一轮交叉代码审查，指出潜在 Bug 或接口不一致之处并汇总给 @agy。">
+              🔍 交叉代码审查 (@codex @claude)
+            </button>
+          </div>
+
+          <div class="mention-bar">
+            <span class="mention-label">快速点名：</span>
+            <button class="mention-chip" type="button" data-mention="@agy ">@agy</button>
+            <button class="mention-chip" type="button" data-mention="@claude ">@claude</button>
+            <button class="mention-chip" type="button" data-mention="@codex ">@codex</button>
+            <button class="mention-chip" type="button" data-mention="@workbuddy ">@workbuddy</button>
+            <button class="mention-chip" type="button" data-mention="@codex-desktop ">@codex-desktop</button>
+          </div>
+
+          <div class="composer-box">
+            <textarea
+              id="composer-input"
+              rows="3"
+              placeholder="输入需求、指令或 @某位智能体（Enter 发送，Shift+Enter 换行）..."
+            ></textarea>
+            <button id="btn-send" class="btn-primary" type="button">发送</button>
+          </div>
+        </footer>
+      </main>
+
+      <!-- 右侧栏：置顶契约黑板 / 共享开发进度 / 文件互斥锁 -->
+      <aside class="inspector">
+        <nav class="inspector-tabs">
+          <button class="tab-btn active" type="button" data-tab="tasks">📋 开发进度</button>
+          <button class="tab-btn" type="button" data-tab="spec">📌 契约黑板</button>
+          <button class="tab-btn" type="button" data-tab="locks">🔒 文件锁</button>
+        </nav>
+
+        <!-- Tab 1: 共享任务进度 -->
+        <section id="tab-tasks" class="tab-panel active">
+          <form id="new-task-form" class="card-form">
+            <input id="task-title-input" class="input-field" type="text" placeholder="新建子任务标题..." required />
+            <div class="inline-row">
+              <select id="task-assignee-select" class="input-field">
+                <option value="">未指派</option>
+                <option value="agy">Antigravity (群主)</option>
+                <option value="claude">Claude Code</option>
+                <option value="codex">Codex CLI</option>
+                <option value="codex-desktop">Codex 桌面端</option>
+                <option value="workbuddy">WorkBuddy</option>
+              </select>
+              <button class="btn-secondary" type="submit">+ 添加任务</button>
+            </div>
+          </form>
+          <div id="task-list" class="card-list"></div>
+        </section>
+
+        <!-- Tab 2: 置顶契约黑板 -->
+        <section id="tab-spec" class="tab-panel">
+          <p class="hint-text">群主 (<code>@agy</code>) 或你可在此维护技术栈、目录结构与接口契约，每次唤醒成员都会自动注入。</p>
+          <textarea id="spec-editor" class="spec-editor" rows="16"></textarea>
+          <div class="inline-row">
+            <input id="spec-summary-input" class="input-field" type="text" placeholder="变更说明（可选）" />
+            <button id="btn-publish-spec" class="btn-primary" type="button">发布黑板</button>
+          </div>
+        </section>
+
+        <!-- Tab 3: 文件互斥锁 -->
+        <section id="tab-locks" class="tab-panel">
+          <p class="hint-text">非 Git 目录或多智能体并行开发时，用于防止同时改写同一文件或目录。</p>
+          <div id="lock-list" class="card-list"></div>
+        </section>
+      </aside>
+    </div>
+
+    <!-- 新建项目房间弹窗 -->
+    <dialog id="new-room-dialog" class="modal">
+      <form id="new-room-form" method="dialog" class="modal-body">
+        <h3>新建协作项目房间</h3>
+        <label class="field-label" for="new-room-name">项目名称</label>
+        <input id="new-room-name" class="input-field" type="text" placeholder="例如：校园二手交易平台" required />
+        <label class="field-label" for="new-room-workspace">工作区路径</label>
+        <input id="new-room-workspace" class="input-field" type="text" placeholder="例如：D:\Projects\campus-market" required />
+        <div class="modal-actions">
+          <button id="btn-cancel-room" class="btn-ghost" type="button">取消</button>
+          <button class="btn-primary" type="submit">创建房间</button>
+        </div>
+      </form>
+    </dialog>
+
+    <script src="/app.js"></script>
+  </body>
+</html>
