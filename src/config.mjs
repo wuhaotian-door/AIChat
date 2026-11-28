@@ -1,9 +1,13 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+const LOCAL_APPDATA = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+const ROAMING_APPDATA = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
 
 export const ROOT_DIR = path.resolve(__dirname, '..');
 export const DEFAULT_HOST = '127.0.0.1';
@@ -35,8 +39,8 @@ export const AGENT_PROFILES = [
     badge: '👑 群主',
     autoWake: true,
     candidates: [
-      'C:\\Users\\ROG\\AppData\\Local\\agy\\bin\\agy.exe',
-      'C:\\Users\\ROG\\AppData\\Local\\agy\\bin\\agy.cmd',
+      path.join(LOCAL_APPDATA, 'agy', 'bin', 'agy.exe'),
+      path.join(LOCAL_APPDATA, 'agy', 'bin', 'agy.cmd'),
     ],
   },
   {
@@ -47,8 +51,8 @@ export const AGENT_PROFILES = [
     badge: '🛠️ 主程',
     autoWake: true,
     candidates: [
-      'C:\\Users\\ROG\\AppData\\Roaming\\npm\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe',
-      'C:\\Users\\ROG\\AppData\\Roaming\\npm\\claude.cmd',
+      path.join(ROAMING_APPDATA, 'npm', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe'),
+      path.join(ROAMING_APPDATA, 'npm', 'claude.cmd'),
     ],
   },
   {
@@ -59,8 +63,8 @@ export const AGENT_PROFILES = [
     badge: '🔍 后端/审查',
     autoWake: true,
     candidates: [
-      'C:\\Users\\ROG\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.js',
-      'C:\\Users\\ROG\\AppData\\Roaming\\npm\\codex.cmd',
+      path.join(ROAMING_APPDATA, 'npm', 'node_modules', '@openai', 'codex', 'bin', 'codex.js'),
+      path.join(ROAMING_APPDATA, 'npm', 'codex.cmd'),
     ],
   },
   {

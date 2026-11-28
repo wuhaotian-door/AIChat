@@ -527,7 +527,7 @@ export class ChatroomDB {
     return task;
   }
 
-  updateTask({ roomId = 'default', agentId = 'human', taskId, status, progress, summary, assigneeId, title }) {
+  updateTask({ roomId = 'default', agentId = 'human', taskId, status, progress, summary, assigneeId, title, description, files }) {
     const existing = this.db.prepare('SELECT * FROM tasks WHERE id = ? AND room_id = ?').get(taskId, roomId);
     if (!existing) throw new Error(`任务不存在: #${taskId}`);
     const cleanAgentId = normalizeAgentId(agentId);
@@ -543,14 +543,19 @@ export class ChatroomDB {
     const nextSummary = summary !== undefined ? String(summary) : existing.last_summary;
     const nextAssignee = assigneeId !== undefined ? (assigneeId ? normalizeAgentId(assigneeId) : null) : existing.assignee_id;
     const nextTitle = title !== undefined ? String(title).trim() || existing.title : existing.title;
+    const nextDescription = description !== undefined ? String(description || '') : existing.description;
+    const nextFilesJson =
+      files !== undefined
+        ? JSON.stringify(Array.isArray(files) ? files.map((f) => String(f).trim()).filter(Boolean) : [])
+        : existing.files_json;
 
     this.db
       .prepare(
         `UPDATE tasks
-         SET title = ?, status = ?, progress = ?, assignee_id = ?, last_summary = ?, updated_at = ?
+         SET title = ?, description = ?, files_json = ?, status = ?, progress = ?, assignee_id = ?, last_summary = ?, updated_at = ?
          WHERE id = ? AND room_id = ?`
       )
-      .run(nextTitle, nextStatus, nextProgress, nextAssignee, nextSummary, ts, taskId, roomId);
+      .run(nextTitle, nextDescription, nextFilesJson, nextStatus, nextProgress, nextAssignee, nextSummary, ts, taskId, roomId);
 
     const updated = this._formatTaskRow(this.db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId));
     let message = null;

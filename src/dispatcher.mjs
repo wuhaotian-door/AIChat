@@ -70,45 +70,199 @@ function formatCliErrorHint(agentId, rawError = '') {
   return '';
 }
 
-function parseJsonResultStdout(stdoutText) {
-  const raw = String(stdoutText || '').trim();
-  if (!raw) return '';
-  try {
-    const parsed = JSON.parse(raw);
-    if (typeof parsed?.result === 'string' && parsed.result.trim()) {
-      return parsed.result.trim();
-    }
-    if (typeof parsed?.content === 'string' && parsed.content.trim()) {
-      return parsed.content.trim();
-    }
-  } catch {
-    // 非 JSON 则尝试逐行提取最后一条 result
-    const lines = raw.split(/\r?\n/).reverse();
-    for (const line of lines) {
-      try {
-        const obj = JSON.parse(line);
-        if (typeof obj?.result === 'string' && obj.result.trim()) {
-          return obj.result.trim();
-        }
-      } catch {
-        // 忽略
-      }
+function shortenToolTarget(input = {}) {
+  const candidate = input.file_path || input.path || input.TargetFile || input.AbsolutePath || input.DirectoryPath || input.pattern || input.query || '';
+  if (!candidate) return '';
+  const clean = String(candidate).replace(/\\/g, '/');
+  const parts = clean.split('/').filter(Boolean);
+  return parts.length > 2 ? parts.slice(-2).join('/') : clean;
+}
+
+function pushStreamAction(stateObj, actionText) {
+  if (!actionText) return;
+  if (!Array.isArray(stateObj.recentActions)) stateObj.recentActions = [];
+  if (stateObj.recentActions[stateObj.recentActions.length - 1] !== actionText) {
+    stateObj.recentActions.push(actionText);
+    if (stateObj.recentActions.length > 6) {
+      stateObj.recentActions.shift();
     }
   }
-  return raw;
+  stateObj.phase = actionText;
+}
+
+/**
+ * 解析 claude / codex / agy 的流式 NDJSON 事件行，提取实时动作阶段与增量回复
+ */
+export function parseStreamEventLine(agentId, rawLine, stateObj) {
+  const line = String(rawLine || '').trim();
+  if (!line) return false;
+  if (!stateObj.rawFallbackLines) stateObj.rawFallbackLines = [];
+  if (!stateObj.codexMessages) stateObj.codexMessages = [];
+  if (!stateObj.recentActions) stateObj.recentActions = [];
+
+  if (!line.startsWith('{')) {
+    stateObj.rawFallbackLines.push(line);
+    return false;
+  }
+
+  let obj;
+  try {
+    obj = JSON.parse(line);
+  } catch {
+    stateObj.rawFallbackLines.push(line);
+    return false;
+  }
+
+  if (agentId === 'claude') {
+    if (obj.type === 'system') {
+      if (obj.subtype === 'init') {
+        stateObj.phase = '⚙️ 会话初始化完成';
+        return true;
+      }
+      if (obj.subtype === 'thinking_tokens') {
+        stateObj.phase = `🧠 深度思考中 (${obj.estimated_tokens || 0} tok)…`;
+        return true;
+      }
+    }
+    if (obj.type === 'assistant' && Array.isArray(obj.message?.content)) {
+      let updated = false;
+      for (const block of obj.message.content) {
+        if (block?.type === 'tool_use') {
+          const name = String(block.name || '');
+          const target = shortenToolTarget(block.input || {});
+          let act = `🔧 调用 ${name}`;
+          if (/^(Read|Glob|Grep)$/i.test(name)) act = `📖 查阅 ${target || '项目文件'}`;
+          else if (/^(Edit|Write|NotebookEdit)$/i.test(name)) act = `✏️ 修改 ${target || '代码文件'}`;
+          else if (/^Bash$/i.test(name)) act = '💻 执行终端命令';
+          else if (name.startsWith('mcp__')) act = '🔗 同步聊天室 MCP';
+          pushStreamAction(stateObj, act);
+          updated = true;
+        } else if (block?.type === 'text' && typeof block.text === 'string' && block.text) {
+          stateObj.partialText = block.text;
+          stateObj.phase = '✍️ 正在输出方案…';
+          updated = true;
+        }
+      }
+      return updated;
+    }
+    if (obj.type === 'result' && typeof obj.result === 'string') {
+      stateObj.finalText = obj.result.trim();
+      stateObj.phase = '✅ 生成完成';
+      return true;
+    }
+    return false;
+  }
+
+  if (agentId === 'codex') {
+    if (obj.type === 'thread.started') {
+      stateObj.phase = '⚙️ Codex 会话已就绪';
+      return true;
+    }
+    if (obj.type === 'turn.started') {
+      stateObj.phase = '🧠 正在分析代码与上下文…';
+      return true;
+    }
+    if (
+      (obj.type === 'item.started' || obj.type === 'item.updated' || obj.type === 'item.completed') &&
+      obj.item
+    ) {
+      const item = obj.item;
+      if (item.type === 'command_execution') {
+        const cmd = String(item.command || '').trim().slice(0, 40);
+        pushStreamAction(stateObj, `💻 执行: ${cmd || '终端命令'}`);
+        return true;
+      }
+      if (item.type === 'file_change') {
+        const fp = item.changes?.[0]?.path ? path.basename(item.changes[0].path) : '';
+        pushStreamAction(stateObj, `✏️ 修改文件${fp ? `: ${fp}` : ''}`);
+        return true;
+      }
+      if (item.type === 'mcp_tool_call') {
+        pushStreamAction(stateObj, `🔗 调用 MCP: ${item.tool || 'ai-chatroom'}`);
+        return true;
+      }
+      if (item.type === 'reasoning') {
+        stateObj.phase = '🧠 推演中…';
+        return true;
+      }
+      if (obj.type === 'item.completed' && item.type === 'agent_message' && typeof item.text === 'string') {
+        const txt = item.text.trim();
+        if (txt) {
+          stateObj.codexMessages.push(txt);
+          stateObj.partialText = stateObj.codexMessages.join('\n\n');
+          stateObj.finalText = stateObj.partialText;
+          stateObj.phase = '✍️ 已生成回复';
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  if (agentId === 'agy') {
+    if (obj.event === 'init') {
+      stateObj.phase = '👑 群主会话已就绪';
+      return true;
+    }
+    if (obj.event === 'step_update' && obj.step_update) {
+      const su = obj.step_update;
+      if (su.step_type === 'agent_response' && typeof su.text_delta === 'string') {
+        stateObj.partialText = `${stateObj.partialText || ''}${su.text_delta}`;
+        stateObj.phase = '✍️ 群主正在流式回复…';
+        return true;
+      }
+      if (su.step_type && su.step_type !== 'user_input') {
+        pushStreamAction(stateObj, `🔧 执行步骤: ${su.step_type}`);
+        return true;
+      }
+    }
+    if (obj.event === 'result' && typeof obj.result?.response === 'string') {
+      stateObj.finalText = obj.result.response.trim();
+      stateObj.phase = '✅ 群主答复完成';
+      return true;
+    }
+    return false;
+  }
+
+  if (typeof obj?.result === 'string' && obj.result.trim()) {
+    stateObj.finalText = obj.result.trim();
+    return true;
+  }
+  return false;
 }
 
 export class AgentDispatcher {
-  constructor(db, { onEvent = null, pollIntervalMs = 1500, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+  constructor(db, { onEvent = null, pollIntervalMs = 1500, timeoutMs = DEFAULT_TIMEOUT_MS, snapshotManager = null } = {}) {
     this.db = db;
     this.onEvent = onEvent;
     this.pollIntervalMs = pollIntervalMs;
     this.timeoutMs = timeoutMs;
+    this.snapshotManager = snapshotManager;
     this.queues = new Map();
     this.active = new Map();
+    this.liveStreams = new Map();
     this.timer = null;
     this.running = false;
     this.stopped = false;
+  }
+
+  getLiveStreams(roomId = null) {
+    const list = [];
+    for (const entry of this.liveStreams.values()) {
+      if (roomId && entry.roomId !== roomId) continue;
+      list.push({
+        agentId: entry.agentId,
+        displayName: entry.displayName,
+        badge: entry.badge,
+        roomId: entry.roomId,
+        msgId: entry.msgId,
+        phase: entry.phase,
+        partialText: entry.partialText,
+        recentActions: [...entry.recentActions],
+        startedAt: entry.startedAt,
+      });
+    }
+    return list;
   }
 
   start() {
@@ -273,9 +427,10 @@ export class AgentDispatcher {
       command = cliPath;
       args = [
         '-p',
+        '--verbose',
         '--no-session-persistence',
         '--output-format',
-        'json',
+        'stream-json',
         '--mcp-config',
         mcpConfigPath,
         '--permission-mode',
@@ -285,6 +440,7 @@ export class AgentDispatcher {
       const sandbox = isDiscuss ? 'read-only' : 'workspace-write';
       const codexArgs = [
         'exec',
+        '--json',
         '-c',
         'mcp_servers.ai-chatroom.env.CHATROOM_DEFAULT_AGENT="codex"',
         '--ephemeral',
@@ -316,7 +472,7 @@ export class AgentDispatcher {
         '-p',
         agyPrompt,
         '--output-format',
-        'text',
+        'stream-json',
         '--mode',
         agyMode,
         '--settings',
@@ -355,14 +511,52 @@ export class AgentDispatcher {
       msg,
     });
 
-    this.db.touchAgent(agentId, 'running', `正在响应 #${msg.id}`);
+    if (room.mode === 'develop' && this.snapshotManager) {
+      try {
+        this.snapshotManager.createSnapshot({
+          roomId,
+          workspacePath: workdir,
+          label: `自动备份：@${agentId} 执行 #${msg.id} 前`,
+          agentId,
+          skipIfUnchanged: true,
+        });
+      } catch {}
+    }
+
+    const streamState = {
+      agentId,
+      displayName: agent.display_name,
+      badge: agent.badge,
+      roomId,
+      msgId: msg.id,
+      phase: `🚀 正在响应 #${msg.id}`,
+      partialText: '',
+      finalText: '',
+      codexMessages: [],
+      rawFallbackLines: [],
+      recentActions: [],
+      startedAt: Date.now(),
+    };
+    this.liveStreams.set(agentId, streamState);
+    this.db.touchAgent(agentId, 'running', streamState.phase);
     this._emit('agent', { roomId, agentId, status: 'running' });
+    this._emit('stream', { roomId, agentId });
 
     const env = {
       ...process.env,
       ...extraEnv,
       CHATROOM_DATA_DIR: getDataDir(),
       CHATROOM_DEFAULT_AGENT: agentId,
+    };
+
+    let lineBuf = '';
+    let lastEmitAt = 0;
+    const maybeEmitStream = (force = false) => {
+      const now = Date.now();
+      if (!force && now - lastEmitAt < 150) return;
+      lastEmitAt = now;
+      this.db.touchAgent(agentId, 'running', streamState.phase);
+      this._emit('stream', { roomId, agentId });
     };
 
     const result = await new Promise((resolve) => {
@@ -393,7 +587,21 @@ export class AgentDispatcher {
       timer.unref?.();
 
       child.stdout?.on('data', (chunk) => {
-        stdout += chunk.toString('utf8');
+        const str = chunk.toString('utf8');
+        stdout += str;
+        lineBuf += str;
+        let nl;
+        let changed = false;
+        while ((nl = lineBuf.indexOf('\n')) !== -1) {
+          const line = lineBuf.slice(0, nl);
+          lineBuf = lineBuf.slice(nl + 1);
+          if (parseStreamEventLine(agentId, line, streamState)) {
+            changed = true;
+          }
+        }
+        if (changed) {
+          maybeEmitStream();
+        }
       });
       child.stderr?.on('data', (chunk) => {
         stderr += chunk.toString('utf8');
@@ -422,12 +630,22 @@ export class AgentDispatcher {
       }
     });
 
+    if (lineBuf.trim()) {
+      parseStreamEventLine(agentId, lineBuf, streamState);
+    }
     this.active.delete(agentId);
+    this.liveStreams.delete(agentId);
     if (tempPromptFile) {
       try {
         fs.unlinkSync(tempPromptFile);
       } catch {}
     }
+
+    const cleaned = (
+      streamState.finalText ||
+      streamState.partialText ||
+      streamState.rawFallbackLines.join('\n')
+    ).trim();
 
     const alreadyPostedViaMcp = this.db.hasMessageBySenderAfter(roomId, agentId, maxMsgIdBefore);
     if (!alreadyPostedViaMcp) {
@@ -442,10 +660,6 @@ export class AgentDispatcher {
           hopCount: 0,
         });
       } else {
-        const cleaned =
-          agentId === 'claude'
-            ? parseJsonResultStdout(result.stdout)
-            : String(result.stdout || '').trim();
         const stderrText = String(result.stderr || '').trim();
         if (cleaned) {
           this.db.postMessage({
@@ -490,8 +704,9 @@ export class AgentDispatcher {
     const isSuccess =
       alreadyPostedViaMcp ||
       result.aborted ||
-      (result.code === 0 && Boolean(String(result.stdout || '').trim()));
+      (result.code === 0 && Boolean(cleaned));
     this.db.touchAgent(agentId, isSuccess ? 'idle' : 'error', '');
+    this._emit('stream', { roomId, agentId });
     this._emit('update', { roomId, agentId });
   }
 

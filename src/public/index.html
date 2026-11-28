@@ -7,6 +7,12 @@
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
+    <div class="ambient-bg" aria-hidden="true">
+      <span class="orb orb-1"></span>
+      <span class="orb orb-2"></span>
+      <span class="orb orb-3"></span>
+    </div>
+
     <div class="app-shell">
       <!-- 左侧栏：项目房间 + 工作目录 + 群成员 -->
       <aside class="sidebar">
@@ -14,7 +20,7 @@
           <div class="brand-mark">◈</div>
           <div>
             <h1>AI 聊天室</h1>
-            <p class="subtitle">Antigravity 群主协同台</p>
+            <p class="subtitle">Antigravity 群主协同台 · v0.2</p>
           </div>
         </div>
 
@@ -24,10 +30,28 @@
             <button id="btn-new-room" class="btn-ghost" type="button">+ 新建</button>
           </div>
           <select id="room-select" class="input-field"></select>
+
           <label class="field-label" for="workspace-input">项目工作目录（各 Agent 共同作业路径）</label>
           <div class="inline-row">
             <input id="workspace-input" class="input-field" type="text" placeholder="例如 D:\my-project" />
+            <button
+              id="btn-browse-workspace"
+              class="btn-folder"
+              type="button"
+              title="浏览电脑文件夹更换工作目录（按住 Shift 用网页浏览）"
+              aria-label="浏览电脑文件夹"
+            >
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+              </svg>
+            </button>
             <button id="btn-save-workspace" class="btn-secondary" type="button">保存</button>
+          </div>
+
+          <div class="workspace-quick-actions">
+            <button id="btn-scan-workspace-sidebar" class="btn-subtle" type="button">
+              ⚡ 扫描当前目录生成项目画像
+            </button>
           </div>
         </section>
 
@@ -40,7 +64,7 @@
         </section>
       </aside>
 
-      <!-- 中间栏：模式开关 + 群聊消息流 + 快捷指令与输入框 -->
+      <!-- 中间栏：模式开关 + 群聊消息流 + 实时流式实况 + 输入区 -->
       <main class="chat-main">
         <header class="chat-header">
           <div class="header-left">
@@ -68,6 +92,9 @@
         </header>
 
         <div id="message-list" class="message-list"></div>
+
+        <!-- 实时流式输出停靠区（A1） -->
+        <div id="live-stream-dock" class="live-stream-dock" hidden></div>
 
         <footer class="composer-area">
           <div class="quick-workflows">
@@ -102,15 +129,16 @@
         </footer>
       </main>
 
-      <!-- 右侧栏：置顶契约黑板 / 共享开发进度 / 文件互斥锁 -->
+      <!-- 右侧栏：开发进度 / 代码变更与回滚 / 置顶契约黑板 / 文件锁 -->
       <aside class="inspector">
         <nav class="inspector-tabs">
-          <button class="tab-btn active" type="button" data-tab="tasks">📋 开发进度</button>
-          <button class="tab-btn" type="button" data-tab="spec">📌 契约黑板</button>
+          <button class="tab-btn active" type="button" data-tab="tasks">📋 进度</button>
+          <button class="tab-btn" type="button" data-tab="changes">📝 变更</button>
+          <button class="tab-btn" type="button" data-tab="spec">📌 黑板</button>
           <button class="tab-btn" type="button" data-tab="locks">🔒 文件锁</button>
         </nav>
 
-        <!-- Tab 1: 共享任务进度 -->
+        <!-- Tab 1: 共享任务进度 (B3) -->
         <section id="tab-tasks" class="tab-panel active">
           <form id="new-task-form" class="card-form">
             <input id="task-title-input" class="input-field" type="text" placeholder="新建子任务标题..." required />
@@ -123,15 +151,40 @@
                 <option value="codex-desktop">Codex 桌面端</option>
                 <option value="workbuddy">WorkBuddy</option>
               </select>
+              <button id="btn-toggle-task-extra" class="btn-ghost" type="button" title="填写验收标准与涉及文件">细节</button>
               <button class="btn-secondary" type="submit">+ 添加任务</button>
+            </div>
+            <div id="task-extra-fields" class="task-extra-fields" hidden>
+              <textarea id="task-desc-input" rows="2" placeholder="验收标准或接口要求（可选）..."></textarea>
+              <input id="task-files-input" class="input-field" type="text" placeholder="预计涉及相对路径，逗号分隔，如 src/app.js, src/db.mjs" />
             </div>
           </form>
           <div id="task-list" class="card-list"></div>
         </section>
 
-        <!-- Tab 2: 置顶契约黑板 -->
+        <!-- Tab 2: 代码变更检测与安全快照回滚 (B1 + B2) -->
+        <section id="tab-changes" class="tab-panel">
+          <div class="changes-toolbar">
+            <span id="changes-meta" class="hint-text">检测工作区改动中…</span>
+            <div class="inline-row">
+              <button id="btn-refresh-changes" class="btn-ghost" type="button">🔄 刷新</button>
+              <button id="btn-create-snapshot" class="btn-secondary" type="button">📸 备份快照</button>
+            </div>
+          </div>
+
+          <div class="section-subhead">工作区文件变动（点击查看 Diff）</div>
+          <div id="change-list" class="card-list"></div>
+
+          <div class="section-subhead">安全快照时间线（支持无 Git 一键回滚）</div>
+          <div id="snapshot-list" class="card-list"></div>
+        </section>
+
+        <!-- Tab 3: 置顶契约黑板 (C1) -->
         <section id="tab-spec" class="tab-panel">
-          <p class="hint-text">群主 (<code>@agy</code>) 或你可在此维护技术栈、目录结构与接口契约，每次唤醒成员都会自动注入。</p>
+          <div class="spec-toolbar">
+            <p class="hint-text">群主 (<code>@agy</code>) 或你维护的技术栈、目录与接口契约，每次唤醒自动注入。</p>
+            <button id="btn-scan-spec" class="btn-secondary" type="button">⚡ 扫描目录填草稿</button>
+          </div>
           <textarea id="spec-editor" class="spec-editor" rows="16"></textarea>
           <div class="inline-row">
             <input id="spec-summary-input" class="input-field" type="text" placeholder="变更说明（可选）" />
@@ -139,7 +192,7 @@
           </div>
         </section>
 
-        <!-- Tab 3: 文件互斥锁 -->
+        <!-- Tab 4: 文件互斥锁 -->
         <section id="tab-locks" class="tab-panel">
           <p class="hint-text">非 Git 目录或多智能体并行开发时，用于防止同时改写同一文件或目录。</p>
           <div id="lock-list" class="card-list"></div>
@@ -154,13 +207,67 @@
         <label class="field-label" for="new-room-name">项目名称</label>
         <input id="new-room-name" class="input-field" type="text" placeholder="例如：校园二手交易平台" required />
         <label class="field-label" for="new-room-workspace">工作区路径</label>
-        <input id="new-room-workspace" class="input-field" type="text" placeholder="例如：D:\Projects\campus-market" required />
+        <div class="inline-row">
+          <input id="new-room-workspace" class="input-field" type="text" placeholder="例如：D:\Projects\campus-market" required />
+          <button
+            id="btn-browse-new-room"
+            class="btn-folder"
+            type="button"
+            title="浏览电脑文件夹选择项目路径"
+            aria-label="浏览电脑文件夹"
+          >
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+            </svg>
+          </button>
+        </div>
+        <label class="checkbox-row">
+          <input id="chk-auto-profile" type="checkbox" checked />
+          <span>创建房间后自动扫描目录，生成初始置顶契约黑板</span>
+        </label>
         <div class="modal-actions">
           <button id="btn-cancel-room" class="btn-ghost" type="button">取消</button>
           <button class="btn-primary" type="submit">创建房间</button>
         </div>
       </form>
     </dialog>
+
+    <!-- 网页内置文件夹浏览兜底弹窗 -->
+    <dialog id="folder-picker-dialog" class="modal modal-picker">
+      <div class="modal-body">
+        <div class="modal-head-row">
+          <h3>📁 选择项目文件夹</h3>
+          <button id="fp-close-x" class="btn-ghost" type="button">✕</button>
+        </div>
+        <div class="fp-nav-bar">
+          <button id="fp-root-btn" class="btn-secondary" type="button">💻 盘符与快捷位置</button>
+          <button id="fp-up-btn" class="btn-secondary" type="button">⬆ 上级目录</button>
+          <div id="fp-current-path" class="fp-path-display">我的电脑</div>
+        </div>
+        <div id="fp-dir-list" class="fp-dir-list"></div>
+        <div class="modal-actions">
+          <button id="fp-cancel-btn" class="btn-ghost" type="button">取消</button>
+          <button id="fp-confirm-btn" class="btn-primary" type="button">选择当前目录</button>
+        </div>
+      </div>
+    </dialog>
+
+    <!-- 在线代码 Diff 查看弹窗 (B1) -->
+    <dialog id="diff-dialog" class="modal modal-diff">
+      <div class="modal-body">
+        <div class="modal-head-row">
+          <div class="diff-title-wrap">
+            <h3 id="diff-file-title">文件差异预览</h3>
+            <span id="diff-stats-badge" class="badge-chip">对比中</span>
+          </div>
+          <button id="diff-close-btn" class="btn-ghost" type="button">✕ 关闭</button>
+        </div>
+        <div id="diff-body" class="diff-body"></div>
+      </div>
+    </dialog>
+
+    <!-- 轻提示容器 -->
+    <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
     <script src="/app.js"></script>
   </body>

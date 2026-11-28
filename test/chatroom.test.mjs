@@ -1,13 +1,19 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { ROOT_DIR } from '../src/config.mjs';
 import { ChatroomDB, extractMentions } from '../src/db.mjs';
-import { AgentDispatcher } from '../src/dispatcher.mjs';
+import { AgentDispatcher, parseStreamEventLine } from '../src/dispatcher.mjs';
 import { createChatroomServer } from '../src/server.mjs';
+import {
+  SnapshotManager,
+  getFileDiff,
+  getWorkspaceChanges,
+  scanWorkspaceProfile,
+} from '../src/workspace.mjs';
 
 function makeTempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'ai-chatroom-test-'));
@@ -473,5 +479,295 @@ test('MCP Server 将带 CHATROOM_DEFAULT_AGENT=codex 的 Codex CLI 识别为 cod
     child.stdin.end();
     await new Promise((r) => child.on('close', r));
     fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('C1 项目画像扫描：正确识别 package.json、scripts、目录树并生成黑板 Markdown', () => {
+  const dir = makeTempDir();
+  try {
+    fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, 'package.json'),
+      JSON.stringify({
+        name: 'campus-market',
+        type: 'module',
+        scripts: { dev: 'node src/index.js', test: 'node --test' },
+        dependencies: { express: '^4.19.0' },
+      }),
+      'utf8'
+    );
+    fs.writeFileSync(path.join(dir, 'src', 'index.js'), 'console.log("hi");\n', 'utf8');
+
+    const profile = scanWorkspaceProfile(dir);
+    assert.equal(profile.ok, true);
+    assert.equal(profile.projectName, 'campus-market');
+    assert.ok(profile.techStack.includes('Express'));
+    assert.ok(profile.tree.some((t) => t.includes('src/index.js')));
+    assert.ok(profile.markdown.includes('# 项目置顶契约黑板 · campus-market'));
+    assert.ok(profile.markdown.includes('`dev`: `node src/index.js`'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('B1 + B2 无 Git 工作区快照、变更检测、Unified Diff 与一键回滚', async () => {
+  const root = makeTempDir();
+  const wsDir = path.join(root, 'workspace');
+  const snapRoot = path.join(root, 'snapshots');
+  fs.mkdirSync(path.join(wsDir, 'src'), { recursive: true });
+  try {
+    fs.writeFileSync(path.join(wsDir, 'src', 'a.js'), 'line1\nline2\nline3\n', 'utf8');
+    const manager = new SnapshotManager(snapRoot);
+
+    const initSnap = manager.createSnapshot({
+      roomId: 'r1',
+      workspacePath: wsDir,
+      label: '初始基线',
+      agentId: 'human',
+    });
+    assert.equal(initSnap.ok, true);
+    assert.equal(initSnap.skipped, false);
+
+    // 幂等性校验：未修改文件时 skipIfUnchanged 应跳过创建
+    const dupSnap = manager.createSnapshot({
+      roomId: 'r1',
+      workspacePath: wsDir,
+      label: '重复检查',
+      skipIfUnchanged: true,
+    });
+    assert.equal(dupSnap.skipped, true);
+
+    // 模拟开发：修改 src/a.js 并新增 src/b.js
+    fs.writeFileSync(path.join(wsDir, 'src', 'a.js'), 'line1\nline2_changed\nline3\nline4\n', 'utf8');
+    fs.writeFileSync(path.join(wsDir, 'src', 'b.js'), 'export const b = 1;\n', 'utf8');
+
+    const chg = await getWorkspaceChanges({
+      roomId: 'r1',
+      workspacePath: wsDir,
+      snapshotManager: manager,
+    });
+    assert.equal(chg.mode, 'snapshot');
+    assert.deepEqual(
+      chg.files.map((f) => [f.path, f.status]),
+      [
+        ['src/a.js', 'modified'],
+        ['src/b.js', 'added'],
+      ]
+    );
+
+    const diffRes = await getFileDiff({
+      roomId: 'r1',
+      workspacePath: wsDir,
+      relPath: 'src/a.js',
+      snapshotManager: manager,
+    });
+    assert.equal(diffRes.ok, true);
+    assert.equal(diffRes.diff.stats.additions, 2);
+    assert.equal(diffRes.diff.stats.deletions, 1);
+    assert.ok(diffRes.diff.unifiedText.includes('+line2_changed'));
+    assert.ok(diffRes.diff.unifiedText.includes('-line2'));
+
+    // 回滚至初始基线：src/a.js 恢复，新增的 src/b.js 被清理
+    const restoreRes = manager.restoreSnapshot({
+      roomId: 'r1',
+      snapshotId: initSnap.snapshot.id,
+      workspacePath: wsDir,
+    });
+    assert.equal(restoreRes.ok, true);
+    assert.equal(restoreRes.restoredFiles, 1);
+    assert.equal(restoreRes.removedAddedFiles, 1);
+    assert.equal(fs.readFileSync(path.join(wsDir, 'src', 'a.js'), 'utf8'), 'line1\nline2\nline3\n');
+    assert.equal(fs.existsSync(path.join(wsDir, 'src', 'b.js')), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('A1 流式 NDJSON 解析：正确提取 claude、codex、agy 的动作阶段与回复文本', () => {
+  const claudeState = { recentActions: [], partialText: '', finalText: '', codexMessages: [], rawFallbackLines: [] };
+  parseStreamEventLine('claude', JSON.stringify({ type: 'system', subtype: 'init' }), claudeState);
+  assert.equal(claudeState.phase, '⚙️ 会话初始化完成');
+  parseStreamEventLine(
+    'claude',
+    JSON.stringify({
+      type: 'assistant',
+      message: {
+        content: [
+          { type: 'tool_use', name: 'Read', input: { file_path: 'src/server.mjs' } },
+          { type: 'text', text: '正在分析路由' },
+        ],
+      },
+    }),
+    claudeState
+  );
+  assert.ok(claudeState.recentActions.some((a) => a.includes('查阅 src/server.mjs')));
+  assert.equal(claudeState.partialText, '正在分析路由');
+  parseStreamEventLine('claude', JSON.stringify({ type: 'result', result: '最终结论' }), claudeState);
+  assert.equal(claudeState.finalText, '最终结论');
+
+  const codexState = { recentActions: [], partialText: '', finalText: '', codexMessages: [], rawFallbackLines: [] };
+  parseStreamEventLine(
+    'codex',
+    JSON.stringify({ type: 'item.completed', item: { type: 'file_change', changes: [{ path: 'src/app.js' }] } }),
+    codexState
+  );
+  assert.ok(codexState.recentActions.some((a) => a.includes('修改文件: app.js')));
+  parseStreamEventLine(
+    'codex',
+    JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Codex 审查完成' } }),
+    codexState
+  );
+  assert.equal(codexState.finalText, 'Codex 审查完成');
+
+  const agyState = { recentActions: [], partialText: '', finalText: '', codexMessages: [], rawFallbackLines: [] };
+  parseStreamEventLine('agy', JSON.stringify({ event: 'init' }), agyState);
+  parseStreamEventLine(
+    'agy',
+    JSON.stringify({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: '第一段' } }),
+    agyState
+  );
+  parseStreamEventLine(
+    'agy',
+    JSON.stringify({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: '第二段' } }),
+    agyState
+  );
+  assert.equal(agyState.partialText, '第一段第二段');
+  parseStreamEventLine('agy', JSON.stringify({ event: 'result', result: { response: '第一段第二段' } }), agyState);
+  assert.equal(agyState.finalText, '第一段第二段');
+});
+
+test('新增 HTTP API 联调：目录浏览、画像扫描、变更 Diff、快照创建/回滚及任务详情更新', async () => {
+  const dir = makeTempDir();
+  const wsDir = path.join(dir, 'proj');
+  fs.mkdirSync(path.join(wsDir, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(wsDir, 'package.json'), JSON.stringify({ name: 'demo-api', scripts: { test: 'echo ok' } }), 'utf8');
+  fs.writeFileSync(path.join(wsDir, 'src', 'main.js'), 'const x = 1;\n', 'utf8');
+
+  const srv = createChatroomServer({
+    dbPath: path.join(dir, 'srv.db'),
+    port: 0,
+    enableDispatcher: false,
+  });
+  try {
+    srv.db.upsertRoom({ id: 'default', workspace_path: wsDir });
+    const addr = await srv.listen();
+    const base = `http://${addr.address}:${addr.port}`;
+
+    // 目录列表接口
+    const dirRes = await fetch(`${base}/api/fs/list-dirs?path=${encodeURIComponent(wsDir)}`);
+    assert.equal(dirRes.status, 200);
+    const dirJson = await dirRes.json();
+    assert.ok(dirJson.entries.some((e) => e.name === 'src'));
+
+    // 项目画像扫描并直接写入契约黑板
+    const profRes = await fetch(`${base}/api/workspace/profile`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ room_id: 'default', apply_to_spec: true }),
+    });
+    assert.equal(profRes.status, 200);
+    const profJson = await profRes.json();
+    assert.ok(profJson.room.spec_markdown.includes('demo-api'));
+
+    // 任务详情与涉及文件更新
+    const tCreate = await fetch(`${base}/api/tasks`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: '改造主入口', assignee_id: 'claude', files: ['src/main.js'] }),
+    }).then((r) => r.json());
+    const tPatch = await fetch(`${base}/api/tasks/${tCreate.task.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ description: '补充导出函数', files: ['src/main.js', 'src/util.js'] }),
+    }).then((r) => r.json());
+    assert.equal(tPatch.task.description, '补充导出函数');
+    assert.deepEqual(tPatch.task.files, ['src/main.js', 'src/util.js']);
+
+    // 创建初始快照 -> 修改文件 -> 查变更与 Diff -> 回滚
+    const snapCreate = await fetch(`${base}/api/workspace/snapshots`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ room_id: 'default', label: '测试基线' }),
+    }).then((r) => r.json());
+    assert.equal(snapCreate.ok, true);
+
+    fs.writeFileSync(path.join(wsDir, 'src', 'main.js'), 'const x = 2;\n', 'utf8');
+
+    const chgJson = await fetch(`${base}/api/workspace/changes?room=default`).then((r) => r.json());
+    assert.ok(chgJson.files.some((f) => f.path === 'src/main.js' && f.status === 'modified'));
+
+    const diffJson = await fetch(`${base}/api/workspace/diff?room=default&file=${encodeURIComponent('src/main.js')}`).then((r) =>
+      r.json()
+    );
+    assert.equal(diffJson.diff.stats.additions, 1);
+    assert.equal(diffJson.diff.stats.deletions, 1);
+
+    const restJson = await fetch(`${base}/api/workspace/snapshots/restore`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ room_id: 'default', snapshot_id: snapCreate.snapshot.id }),
+    }).then((r) => r.json());
+    assert.equal(restJson.ok, true);
+    assert.equal(fs.readFileSync(path.join(wsDir, 'src', 'main.js'), 'utf8'), 'const x = 1;\n');
+  } finally {
+    await srv.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Git 流程测试：Git 仓库自动启用 git 模式检测增删改（含中文文件名）并生成精确 Diff', async () => {
+  const dir = makeTempDir();
+  const wsDir = path.join(dir, 'git-repo');
+  const snapRoot = path.join(dir, 'snaps');
+  fs.mkdirSync(path.join(wsDir, 'src'), { recursive: true });
+  try {
+    fs.writeFileSync(path.join(wsDir, 'src', 'index.js'), 'const a = 1;\nconsole.log(a);\n', 'utf8');
+    fs.writeFileSync(path.join(wsDir, '说明文档.md'), '# 初始说明\n第一行\n', 'utf8');
+
+    execFileSync('git', ['init'], { cwd: wsDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: wsDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: wsDir, stdio: 'ignore' });
+    execFileSync('git', ['add', '-A'], { cwd: wsDir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: wsDir, stdio: 'ignore' });
+
+    // 修改英文文件、中文文件，并新增未跟踪文件
+    fs.writeFileSync(path.join(wsDir, 'src', 'index.js'), 'const a = 2;\nconsole.log(a);\n', 'utf8');
+    fs.writeFileSync(path.join(wsDir, '说明文档.md'), '# 初始说明\n第一行\n第二行\n', 'utf8');
+    fs.writeFileSync(path.join(wsDir, 'src', 'feature.js'), 'export function hello() { return "hi"; }\n', 'utf8');
+
+    const manager = new SnapshotManager(snapRoot);
+    const chg = await getWorkspaceChanges({
+      roomId: 'git-test',
+      workspacePath: wsDir,
+      snapshotManager: manager,
+    });
+    assert.equal(chg.ok, true);
+    assert.equal(chg.mode, 'git');
+    assert.equal(chg.comparedWith, 'Git HEAD');
+    assert.ok(chg.files.some((f) => f.path === 'src/index.js' && f.status === 'modified'));
+    assert.ok(chg.files.some((f) => f.path === '说明文档.md' && f.status === 'modified'));
+    assert.ok(chg.files.some((f) => f.path === 'src/feature.js' && f.status === 'added'));
+
+    const modDiff = await getFileDiff({
+      roomId: 'git-test',
+      workspacePath: wsDir,
+      relPath: 'src/index.js',
+      snapshotManager: manager,
+    });
+    assert.equal(modDiff.mode, 'git');
+    assert.equal(modDiff.diff.stats.additions, 1);
+    assert.equal(modDiff.diff.stats.deletions, 1);
+    assert.ok(modDiff.diff.unifiedText.includes('+const a = 2;'));
+
+    const addDiff = await getFileDiff({
+      roomId: 'git-test',
+      workspacePath: wsDir,
+      relPath: 'src/feature.js',
+      snapshotManager: manager,
+    });
+    assert.equal(addDiff.status, 'added');
+    assert.equal(addDiff.diff.stats.additions, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

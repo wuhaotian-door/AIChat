@@ -5,6 +5,14 @@ import { pathToFileURL } from 'node:url';
 import { DEFAULT_HOST, DEFAULT_PORT, ROOT_DIR, getDbPath } from './config.mjs';
 import { ChatroomDB } from './db.mjs';
 import { AgentDispatcher } from './dispatcher.mjs';
+import {
+  SnapshotManager,
+  getFileDiff,
+  getWorkspaceChanges,
+  listDirectories,
+  pickFolderDialog,
+  scanWorkspaceProfile,
+} from './workspace.mjs';
 
 const PUBLIC_DIR = path.join(ROOT_DIR, 'src', 'public');
 const MIME_TYPES = {
@@ -60,6 +68,7 @@ export function createChatroomServer({
   enableDispatcher = true,
 } = {}) {
   const db = new ChatroomDB(dbPath);
+  const snapshotManager = new SnapshotManager(path.join(path.dirname(dbPath), 'snapshots'));
   const sseClients = new Set();
 
   function broadcastUpdate(roomId = 'default', eventName = 'update') {
@@ -75,9 +84,31 @@ export function createChatroomServer({
     }
   }
 
+  function broadcastStream(roomId = 'default') {
+    const liveStreams = dispatcher ? dispatcher.getLiveStreams(roomId) : [];
+    const payload = `event: stream\ndata: ${JSON.stringify({ roomId, liveStreams, ts: Date.now() })}\n\n`;
+    for (const client of sseClients) {
+      if (!client.roomId || client.roomId === roomId) {
+        try {
+          client.res.write(payload);
+        } catch {
+          sseClients.delete(client);
+        }
+      }
+    }
+  }
+
   const dispatcher = enableDispatcher
     ? new AgentDispatcher(db, {
-        onEvent: (ev) => broadcastUpdate(ev.roomId || 'default', 'update'),
+        snapshotManager,
+        onEvent: (ev) => {
+          const rId = ev.roomId || 'default';
+          if (ev.type === 'stream') {
+            broadcastStream(rId);
+          } else {
+            broadcastUpdate(rId, 'update');
+          }
+        },
       })
     : null;
 
@@ -123,6 +154,7 @@ export function createChatroomServer({
         sendJson(res, 200, {
           ...snap,
           runningAgents: dispatcher ? dispatcher.getRunningAgents() : [],
+          liveStreams: dispatcher ? dispatcher.getLiveStreams(roomId) : [],
         });
         return;
       }
@@ -224,6 +256,8 @@ export function createChatroomServer({
           summary: body.summary,
           assigneeId: body.assignee_id,
           title: body.title,
+          description: body.description,
+          files: body.files,
         });
         broadcastUpdate(roomId);
         sendJson(res, 200, { ok: true, ...updated });
@@ -258,6 +292,141 @@ export function createChatroomServer({
         });
         broadcastUpdate(roomId);
         sendJson(res, 200, unlockRes);
+        return;
+      }
+
+      // ── 文件夹浏览与电脑原生选择器 ──────────────────────────────
+      if (method === 'POST' && pathname === '/api/fs/pick-folder') {
+        const body = await readJsonBody(req);
+        const result = await pickFolderDialog(body.initial_path || '');
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/fs/list-dirs') {
+        const targetPath = reqUrl.searchParams.get('path') || '';
+        const result = listDirectories(targetPath);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      // ── 工作区项目画像、代码变更、Diff 与快照回滚 ────────────────
+      if (method === 'POST' && pathname === '/api/workspace/profile') {
+        const body = await readJsonBody(req);
+        const roomId = body.room_id || 'default';
+        const room = db.getRoom(roomId);
+        const wsPath = body.workspace_path || room?.workspace_path || ROOT_DIR;
+        const profile = scanWorkspaceProfile(wsPath);
+        if (!profile.ok) {
+          sendJson(res, 400, profile);
+          return;
+        }
+        if (body.apply_to_spec && room) {
+          const specRes = db.publishSpec({
+            roomId,
+            senderId: body.sender_id || 'human',
+            specMarkdown: profile.markdown,
+            summary: `自动扫描生成项目画像（${profile.techStack.join(' / ') || '基础骨架'}）`,
+          });
+          if (specRes.ok) {
+            broadcastUpdate(roomId);
+          }
+          sendJson(res, 200, { ...profile, room: specRes.room });
+          return;
+        }
+        sendJson(res, 200, profile);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/workspace/changes') {
+        const roomId = reqUrl.searchParams.get('room') || 'default';
+        const baseSnapId = reqUrl.searchParams.get('base_snapshot_id') || null;
+        const room = db.getRoom(roomId);
+        if (!room) {
+          sendJson(res, 404, { ok: false, error: `房间不存在: ${roomId}` });
+          return;
+        }
+        const changes = await getWorkspaceChanges({
+          roomId,
+          workspacePath: room.workspace_path,
+          snapshotManager,
+          baseSnapshotId: baseSnapId,
+        });
+        sendJson(res, 200, changes);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/workspace/diff') {
+        const roomId = reqUrl.searchParams.get('room') || 'default';
+        const file = reqUrl.searchParams.get('file') || '';
+        const baseSnapId = reqUrl.searchParams.get('base_snapshot_id') || null;
+        const room = db.getRoom(roomId);
+        if (!room) {
+          sendJson(res, 404, { ok: false, error: `房间不存在: ${roomId}` });
+          return;
+        }
+        const diffRes = await getFileDiff({
+          roomId,
+          workspacePath: room.workspace_path,
+          relPath: file,
+          snapshotManager,
+          baseSnapshotId: baseSnapId,
+        });
+        sendJson(res, 200, diffRes);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/workspace/snapshots') {
+        const roomId = reqUrl.searchParams.get('room') || 'default';
+        const room = db.getRoom(roomId);
+        const list = snapshotManager.listSnapshots(roomId, room?.workspace_path || null);
+        sendJson(res, 200, { ok: true, snapshots: list });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/workspace/snapshots') {
+        const body = await readJsonBody(req);
+        const roomId = body.room_id || 'default';
+        const room = db.getRoom(roomId);
+        if (!room) {
+          sendJson(res, 404, { ok: false, error: `房间不存在: ${roomId}` });
+          return;
+        }
+        const snapRes = snapshotManager.createSnapshot({
+          roomId,
+          workspacePath: room.workspace_path,
+          label: body.label || '手动创建快照',
+          agentId: body.agent_id || 'human',
+          skipIfUnchanged: Boolean(body.skip_if_unchanged),
+        });
+        broadcastUpdate(roomId);
+        sendJson(res, 200, snapRes);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/workspace/snapshots/restore') {
+        const body = await readJsonBody(req);
+        const roomId = body.room_id || 'default';
+        const room = db.getRoom(roomId);
+        if (!room) {
+          sendJson(res, 404, { ok: false, error: `房间不存在: ${roomId}` });
+          return;
+        }
+        const resRestore = snapshotManager.restoreSnapshot({
+          roomId,
+          snapshotId: body.snapshot_id,
+          workspacePath: room.workspace_path,
+        });
+        db.postMessage({
+          roomId,
+          senderId: 'agy',
+          channel: 'main',
+          msgType: 'system',
+          content: `⏪ 已将工作区回滚至快照「${resRestore.snapshot.label}」（还原 ${resRestore.restoredFiles} 个文件，清理新增 ${resRestore.removedAddedFiles} 个文件）。`,
+          hopCount: 0,
+        });
+        broadcastUpdate(roomId);
+        sendJson(res, 200, resRestore);
         return;
       }
 
